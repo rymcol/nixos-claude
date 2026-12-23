@@ -1,0 +1,70 @@
+name: Update
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: update
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.update.outputs.changed }}
+      version: ${{ steps.update.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - id: update
+        run: |
+          scripts/update.sh
+          echo "version=$(jq -r .version sources.json)" >>"$GITHUB_OUTPUT"
+          if git diff --quiet -- sources.json; then
+            echo "changed=false" >>"$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >>"$GITHUB_OUTPUT"
+          fi
+
+  # Build the new version on every platform before anything is committed.
+  build:
+    needs: check
+    if: needs.check.outputs.changed == 'true'
+    uses: ./.github/workflows/ci.yml
+    with:
+      version: ${{ needs.check.outputs.version }}
+
+  commit:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Commit, tag and push
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          old="$(jq -r .version sources.json)"
+          scripts/update.sh "$VERSION"
+          if git diff --quiet -- sources.json; then
+            echo "Already up to date."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "claude-code: $old -> $VERSION" -- sources.json
+
+          refs=(HEAD)
+          if ! git ls-remote --exit-code --tags origin "v$VERSION" >/dev/null; then
+            git tag "v$VERSION"
+            refs+=("v$VERSION")
+          fi
+          git push origin "${refs[@]}"
